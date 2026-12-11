@@ -37,7 +37,7 @@ import {
   type WhiteboardStroke,
   type WireMessage,
 } from "@velodeck/protocol";
-import { AsyncSemaphore, verifyPassword } from "./auth.js";
+import { AsyncSemaphore, signJwt, verifyJwt, verifyPassword } from "./auth.js";
 import { DEFAULT_STUN_URLS, loadConfig, type ServerConfig } from "./config.js";
 import { createVeloDeckServer, type VeloDeckServer } from "./httpServer.js";
 import { cloneDeviceSummary, VeloDeckStore } from "./store.js";
@@ -6158,4 +6158,183 @@ test("[P1-5 & P3-2 & P2-3..P3-1] Hardened whiteboard, coordinate-less mouse comm
   } satisfies ControlAckMessage);
   await new Promise((r) => setTimeout(r, 30));
   assert.equal(ctrl1.drainJson().length, 0);
+});
+
+test("7x24 unattended agent continuity: already-bound device reconnects after 14-day JWT expiry while new devices, unbound devices, controllers, and revoked tokenVersions remain strictly rejected", async (t) => {
+  const { server, baseUrl, wsUrl } = await startServer({
+    registrationInviteCode: "UNATTENDED-JWT-INVITE",
+  });
+  t.after(() => server.close());
+
+  const regA = await fetch(`${baseUrl}/api/auth/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      username: "owner_a",
+      password: "owner-a-password-123",
+      inviteCode: "UNATTENDED-JWT-INVITE",
+    }),
+  });
+  assert.equal(regA.status, 201);
+  const { token: freshTokenA, user: userA } = (await regA.json()) as {
+    token: string;
+    user: UserProfile;
+  };
+
+  const regB = await fetch(`${baseUrl}/api/auth/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      username: "owner_b",
+      password: "owner-b-password-123",
+      inviteCode: "UNATTENDED-JWT-INVITE",
+    }),
+  });
+  assert.equal(regB.status, 201);
+  const { user: userB } = (await regB.json()) as { token: string; user: UserProfile };
+
+  // Mint expired HS256 JWTs signed with the server's real jwtSecret
+  const expiredTokenA = signJwt(
+    { sub: userA.userId, username: userA.username, tv: 1 },
+    server.hub.jwtSecret,
+    -3600,
+  );
+  const expiredTokenB = signJwt(
+    { sub: userB.userId, username: userB.username, tv: 1 },
+    server.hub.jwtSecret,
+    -3600,
+  );
+  assert.equal(verifyJwt(expiredTokenA, server.hub.jwtSecret), null);
+  assert.equal(
+    verifyJwt(expiredTokenA, server.hub.jwtSecret, { allowExpired: true })?.sub,
+    userA.userId,
+  );
+
+  // 1. New (never-bound) device MUST NOT bind using an expired JWT
+  const newDevWs = await TestWsClient.connect(wsUrl);
+  t.after(() => newDevWs.close());
+  newDevWs.sendJson(
+    makeAgentRegister({
+      deviceId: "brand-new-dev-01",
+      deviceSecret: "brand-new-secret-01",
+      authToken: expiredTokenA,
+    }),
+  );
+  const newDevErr = await newDevWs.nextJson<ErrorMessage>();
+  assert.equal(newDevErr.code, "UNAUTHORIZED");
+
+  // 2. Controller WS & HTTP API MUST STILL reject expired JWTs strictly
+  const expiredCtrl = await TestWsClient.connect(wsUrl);
+  t.after(() => expiredCtrl.close());
+  expiredCtrl.sendJson({
+    type: "controller.auth",
+    authToken: expiredTokenA,
+    clientId: "ctrl-expired-01",
+  });
+  const expiredCtrlErr = await expiredCtrl.nextJson<ErrorMessage>();
+  assert.equal(expiredCtrlErr.code, "UNAUTHORIZED");
+
+  const meExpiredRes = await fetch(`${baseUrl}/api/auth/me`, {
+    headers: { Authorization: `Bearer ${expiredTokenA}` },
+  });
+  assert.equal(meExpiredRes.status, 401);
+
+  // 3. Register & bind device initially with valid JWT, then disconnect
+  const agent1 = await TestWsClient.connect(wsUrl);
+  agent1.sendJson(
+    makeAgentRegister({
+      deviceId: "unattended-phone-01",
+      deviceSecret: "unattended-secret-01",
+      authToken: freshTokenA,
+    }),
+  );
+  const regMsg1 = await agent1.nextJson<AgentRegisteredMessage>();
+  assert.equal(regMsg1.ownerUsername, "owner_a");
+  await agent1.close();
+
+  // 4. Transferring ownership to user B with user B's expired JWT MUST BE REJECTED
+  const hijackWs = await TestWsClient.connect(wsUrl);
+  t.after(() => hijackWs.close());
+  hijackWs.sendJson(
+    makeAgentRegister({
+      deviceId: "unattended-phone-01",
+      deviceSecret: "unattended-secret-01",
+      authToken: expiredTokenB,
+    }),
+  );
+  const hijackErr = await hijackWs.nextJson<ErrorMessage>();
+  assert.equal(hijackErr.code, "UNAUTHORIZED");
+
+  // 5. Already-bound device reconnecting to its existing owner with expired-only JWT SUCCEEDS
+  const agent2 = await TestWsClient.connect(wsUrl);
+  t.after(() => agent2.close());
+  agent2.sendJson(
+    makeAgentRegister({
+      deviceId: "unattended-phone-01",
+      deviceSecret: "unattended-secret-01",
+      authToken: expiredTokenA,
+    }),
+  );
+  const regMsg2 = await agent2.nextJson<AgentRegisteredMessage>();
+  assert.equal(regMsg2.deviceId, "unattended-phone-01");
+  assert.equal(regMsg2.ownerUsername, "owner_a");
+
+  // 6. Owner logs out all sessions (bumps tokenVersion 1 -> 2) -> live agent kicked AND expired JWT rejected!
+  const logoutAllRes = await fetch(`${baseUrl}/api/auth/logout-all`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${freshTokenA}` },
+  });
+  assert.equal(logoutAllRes.status, 200);
+
+  const agent3 = await TestWsClient.connect(wsUrl);
+  t.after(() => agent3.close());
+  agent3.sendJson(
+    makeAgentRegister({
+      deviceId: "unattended-phone-01",
+      deviceSecret: "unattended-secret-01",
+      authToken: expiredTokenA,
+    }),
+  );
+  const revokedErr = await agent3.nextJson<ErrorMessage>();
+  assert.equal(revokedErr.code, "UNAUTHORIZED");
+
+  // 7. Re-login (tv=2), mint an expired tv=2 JWT, unbind device -> expired tv=2 JWT MUST BE REJECTED
+  const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username: "owner_a", password: "owner-a-password-123" }),
+  });
+  assert.equal(loginRes.status, 200);
+  const { token: freshTokenTv2 } = (await loginRes.json()) as { token: string };
+  const expiredTokenTv2 = signJwt(
+    { sub: userA.userId, username: userA.username, tv: 2 },
+    server.hub.jwtSecret,
+    -60,
+  );
+
+  assert.equal(server.hub.unbindDevice(userA.userId, "unattended-phone-01"), true);
+  const agent4 = await TestWsClient.connect(wsUrl);
+  t.after(() => agent4.close());
+  agent4.sendJson(
+    makeAgentRegister({
+      deviceId: "unattended-phone-01",
+      deviceSecret: "unattended-secret-01",
+      authToken: expiredTokenTv2,
+    }),
+  );
+  const unboundErr = await agent4.nextJson<ErrorMessage>();
+  assert.equal(unboundErr.code, "UNAUTHORIZED");
+
+  // Fresh tv=2 token still re-binds cleanly
+  const agent5 = await TestWsClient.connect(wsUrl);
+  t.after(() => agent5.close());
+  agent5.sendJson(
+    makeAgentRegister({
+      deviceId: "unattended-phone-01",
+      deviceSecret: "unattended-secret-01",
+      authToken: freshTokenTv2,
+    }),
+  );
+  const regMsg5 = await agent5.nextJson<AgentRegisteredMessage>();
+  assert.equal(regMsg5.ownerUsername, "owner_a");
 });

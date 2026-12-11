@@ -2053,9 +2053,28 @@ export class VeloDeckHub {
 
     let boundUser: UserProfile | null = null;
     let boundTokenVersion: number | undefined;
+    let authTokenExpiredGrace = false;
     if (hasAuthToken) {
-      const claims = verifyJwt(msg.authToken!.trim(), this.jwtSecret);
-      const userWithTv = claims ? this.store.getUserWithTokenVersion(claims.sub) : null;
+      const rawToken = msg.authToken!.trim();
+      let claims = verifyJwt(rawToken, this.jwtSecret);
+      let userWithTv = claims ? this.store.getUserWithTokenVersion(claims.sub) : null;
+
+      // 7x24 unattended continuity: allow an already-bound device (verified by persistent
+      // deviceSecret above) to reconnect to its existing owner after the 14-day login JWT
+      // naturally ages out, provided the HMAC signature is valid AND tokenVersion (`tv`) still
+      // matches (so password change, logout-all, and device unbind still revoke immediately).
+      if (!claims && existingStored?.ownerUserId) {
+        const expiredClaims = verifyJwt(rawToken, this.jwtSecret, { allowExpired: true });
+        if (expiredClaims && expiredClaims.sub === existingStored.ownerUserId) {
+          const existingOwnerWithTv = this.store.getUserWithTokenVersion(expiredClaims.sub);
+          if (existingOwnerWithTv && existingOwnerWithTv.tokenVersion === expiredClaims.tv) {
+            claims = expiredClaims;
+            userWithTv = existingOwnerWithTv;
+            authTokenExpiredGrace = true;
+          }
+        }
+      }
+
       if (!claims || !userWithTv || userWithTv.tokenVersion !== claims.tv) {
         this.recordFailedAuth(conn.ip);
         this.audit.log({
@@ -2352,7 +2371,11 @@ export class VeloDeckHub {
       ok: true,
       userId: ownerUserId,
       deviceId,
-      detail: latestStored ? "reconnected" : "new_device",
+      detail: latestStored
+        ? authTokenExpiredGrace
+          ? "reconnected_expired_jwt_grace"
+          : "reconnected"
+        : "new_device",
     });
 
     const reply: AgentRegisteredMessage = {

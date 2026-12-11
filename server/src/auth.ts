@@ -277,7 +277,21 @@ export function signJwt(
   return `${signingInput}.${sigB64}`;
 }
 
-export function verifyJwt(token: string, secret: string): AuthJwtClaims | null {
+export interface VerifyJwtOptions {
+  /**
+   * When true, still enforces HS256 algorithm, HMAC-SHA256 signature, canonical base64url encoding,
+   * and claim schema/types, while ignoring `exp` timestamp expiration.
+   * ONLY used for 7x24 unattended agent reconnects whose persistent deviceSecret & owner binding
+   * are already verified and whose tokenVersion (`tv`) still matches the current user record.
+   */
+  allowExpired?: boolean;
+}
+
+export function verifyJwt(
+  token: string,
+  secret: string,
+  options?: VerifyJwtOptions,
+): AuthJwtClaims | null {
   if (typeof token !== "string" || typeof secret !== "string" || secret.length === 0) {
     return null;
   }
@@ -338,7 +352,7 @@ export function verifyJwt(token: string, secret: string): AuthJwtClaims | null {
     }
 
     const nowSec = Math.floor(Date.now() / 1000);
-    if (claims.exp <= nowSec) {
+    if (!options?.allowExpired && claims.exp <= nowSec) {
       return null;
     }
 
